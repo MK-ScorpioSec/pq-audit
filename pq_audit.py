@@ -1204,39 +1204,46 @@ def audit_docker_image(image):
 
 # ─── Plan de remediacion ───────────────────────────────────────────────────────
 
-def build_remediation_plan(findings):
-    """Generate prioritized migration plan."""
-    by_risk = {"BROKEN_NOW": [], "SNDL_VULNERABLE": [], "TRANSITION_REQUIRED": [], "PQ_HYBRID_MISSING": []}
+def build_remediation_plan(findings, profile="general"):
+    """Generate a prioritized migration plan for the selected policy profile."""
+    by_risk = {"BROKEN_NOW": [], "SNDL_VULNERABLE": [], "TRANSITION_REQUIRED": [], "PQ_HYBRID_MISSING": [], "PQ_PARAM_BELOW_POLICY": []}
     for f in findings:
         risk = f.get("risk", "")
         if risk in by_risk:
             by_risk[risk].append(f)
-
-    plan = {
+    guide = pq_guidance(profile)
+    return {
+        "profile": profile,
         "immediate_actions_broken": {
-            "deadline": "30 dias",
-            "rationale": "Ya roto clasicamente. Riesgo operativo actual.",
+            "deadline": "30 days",
+            "rationale": "Already broken classically. Current operational risk.",
             "count": len(by_risk["BROKEN_NOW"]),
             "items": by_risk["BROKEN_NOW"][:10],
         },
         "short_term_sndl": {
-            "deadline": "6-12 meses",
-            "rationale": "Store-Now-Decrypt-Later. Data long-lived en riesgo con CRQC ~2030s.",
+            "deadline": "6-12 months",
+            "rationale": "Store-now-decrypt-later: long-lived data is exposed to a future CRQC.",
             "count": len(by_risk["SNDL_VULNERABLE"]),
             "items": by_risk["SNDL_VULNERABLE"][:10],
         },
         "medium_term_transition": {
-            "deadline": "12-24 meses",
-            "rationale": "Migrate to PQ hybrid or stronger primitives before 2030.",
+            "deadline": "12-24 months",
+            "rationale": "Move to PQ primitives or stronger classical ones before 2030.",
             "count": len(by_risk["TRANSITION_REQUIRED"]),
         },
-        "long_term_hybrid": {
-            "deadline": "24-36 meses",
-            "rationale": "Adoptar hybrid PQC (NIST FIPS 203/204/205).",
-            "count": len(by_risk["PQ_HYBRID_MISSING"]),
+        "parameter_level": {
+            "deadline": "with each deployment",
+            "rationale": "Raise parameters to the selected profile (%s): KEM %s; signature %s" % (profile, guide["kem"], guide["signature"]),
+            "count": len(by_risk["PQ_PARAM_BELOW_POLICY"]),
+            "items": by_risk["PQ_PARAM_BELOW_POLICY"][:10],
         },
+        "hybrid_policy": {"rationale": guide["hybrid"], "count": len(by_risk["PQ_HYBRID_MISSING"])},
+        "timeline": guide["timeline"],
+        "crypto_agility_checklist": guide["crypto_agility_checklist"],
+        "vendor_questionnaire_phases": guide["vendor_questionnaire_phases"],
+        "watched_schemes": guide["watched_schemes"],
+        "sources": guide["sources"],
     }
-    return plan
 
 
 # ─── Main ──────────────────────────────────────────────────────────────────────
@@ -1304,7 +1311,8 @@ def main():
             "total_findings": len(all_findings),
             "by_risk": {r: sum(1 for f in all_findings if f.get("risk") == r) for r in RISK_PQ.keys()},
         },
-        "remediation_plan": build_remediation_plan(all_findings),
+        "profile": args.profile,
+        "remediation_plan": build_remediation_plan(all_findings, args.profile),
         "findings": all_findings,
     }
 
