@@ -383,7 +383,7 @@ def audit_code(path):
 
 # ─── Layer 3: SYSTEM (TLS / SSH / PGP / certs) ─────────────────────────────────
 
-def audit_tls(host, port=443):
+def audit_tls(host, port=443, profile="general"):
     """Layer 3a: TLS/SSL configuration of a host."""
     findings = []
     ctx = ssl.create_default_context()
@@ -422,21 +422,13 @@ def audit_tls(host, port=443):
                             "description": f"Weak cipher: {cipher_name}",
                             "risk": "BROKEN_NOW",
                         })
-                    # PQ hybrid?
-                    if not any(pq in cipher_name.lower() for pq in ["kyber", "ml_kem", "mlkem"]):
-                        findings.append({
-                            "layer": "SYSTEM", "sub": "TLS",
-                            "host": f"{host}:{port}",
-                            "description": "TLS sin hybrid PQ (ML-KEM/Kyber)",
-                            "risk": "SNDL_VULNERABLE",
-                            "note": "Considerar TLS 1.3 + X25519Kyber768Draft00",
-                        })
     except Exception as e:
         findings.append({
             "layer": "SYSTEM", "sub": "TLS",
             "host": f"{host}:{port}",
             "error": str(e),
         })
+    findings.extend(audit_tls_pq_groups(host, port, profile))
     return findings
 
 
@@ -1275,7 +1267,7 @@ def main():
     if args.layer in ("all", "crypto", "code") and args.target and Path(args.target).exists():
         all_findings.extend(audit_pq_params(args.target, args.profile))
     if args.layer in ("all", "system", "tls") and args.host:
-        all_findings.extend(audit_tls(args.host, args.port))
+        all_findings.extend(audit_tls(args.host, args.port, args.profile))
     if args.layer in ("all", "ssh") and args.host:
         all_findings.extend(audit_ssh_config(args.host, args.port))
     if args.layer in ("all", "cert", "system") and args.file:
