@@ -2,6 +2,8 @@
 """
 pq_audit.py — Post-Quantum Holistic Security Audit
 
+Policy profiles (--profile general|cnsa2), parameter-level checks and TLS PQ key-exchange detection by negotiated group.
+
 Scope: cryptography + code + encryption + systems + dependencies + certificates.
 
 Adaptive defense: not just isolated weak crypto detection, but end-to-end
@@ -53,6 +55,7 @@ RISK_PQ = {
     "TRANSITION_REQUIRED": "Secure today but vulnerable to CRQC ~2030s. Migrate medium-term.",
     "PQ_HYBRID_MISSING": "Uses NIST-safe algorithm but lacks hybrid PQC. Consider hybrid scheme.",
     "PQ_SAFE": "Post-Quantum safe (AES-256, SHA-384+, ML-KEM, ML-DSA, SPHINCS+).",
+    "PQ_PARAM_BELOW_POLICY": "PQ algorithm in use but the parameter set is below the selected policy profile.",
 }
 
 
@@ -78,7 +81,7 @@ CRYPTO_CATALOG = {
     "chacha20": {"risk": "PQ_SAFE"},
     # asymmetric
     "rsa_1024": {"risk": "BROKEN_NOW"},
-    "rsa_2048": {"risk": "SNDL_VULNERABLE", "replace_with": "Hybrid X25519+ML-KEM or migrate to pure ML-KEM"},
+    "rsa_2048": {"risk": "SNDL_VULNERABLE", "replace_with": "general profile: hybrid X25519MLKEM768 (RFC 10024); cnsa2 profile: ML-KEM-1024 (NSA does not require hybrid)"},
     "rsa_3072": {"risk": "SNDL_VULNERABLE", "note": "Better than 2048 but not PQ-safe"},
     "rsa_4096": {"risk": "SNDL_VULNERABLE"},
     "ecdsa_p256": {"risk": "SNDL_VULNERABLE"},
@@ -86,7 +89,7 @@ CRYPTO_CATALOG = {
     "ecdsa_p521": {"risk": "SNDL_VULNERABLE"},
     "ecdsa_secp192": {"risk": "BROKEN_NOW"},
     "ecdsa_secp224": {"risk": "BROKEN_NOW"},
-    "ed25519": {"risk": "SNDL_VULNERABLE", "note": "Classically secure. Migrate to hybrid Ed25519+ML-DSA"},
+    "ed25519": {"risk": "SNDL_VULNERABLE", "note": "Classically secure. general profile: hybrid with ML-DSA; cnsa2 profile: EdDSA is not an NSA-approved algorithm"},
     "x25519": {"risk": "SNDL_VULNERABLE", "note": "Migrate to hybrid X25519+ML-KEM"},
     "dh_512": {"risk": "BROKEN_NOW"},
     "dh_768": {"risk": "BROKEN_NOW"},
@@ -97,6 +100,200 @@ CRYPTO_CATALOG = {
     "ml_dsa": {"risk": "PQ_SAFE", "note": "CRYSTALS-Dilithium / FIPS-204"},
     "slh_dsa": {"risk": "PQ_SAFE", "note": "SPHINCS+ / FIPS-205"},
 }
+
+
+# ─── v2 (2026-12-03): policy profiles, parameter-level checks, TLS PQ key-exchange by GROUP ───────────────
+# Sources (read 2026-12-03; labels: VERIFIED = read in the primary document, SECONDARY = news report):
+#   NSA CSA "Immediate Actions to Push Toward Post-Quantum" (Dec 2026, PP-26-4956)          VERIFIED
+#   NSA "CNSA Suite 2.0 and Quantum Computing FAQ" v2.2 (Oct 2026, PP-26-3194)              VERIFIED
+#   ASD ACSC / CISA / NSA "Post-quantum questions to ask your vendors" (2026)               VERIFIED
+#   The Hacker News 2026-12-01 on the CIRG assessment of the Anthropic lattice papers        SECONDARY
+PQ_PROFILES = {
+    "general": {
+        "name": "General practice (CIRG 2026-12 + IETF RFC 10024 hybrid TLS)",
+        "kem": "X25519MLKEM768 hybrid today; highest ML-KEM level each application supports",
+        "signature": "ML-DSA at the highest level supported; keep classical signatures alongside until PQ PKI is ready",
+        "hybrid": "recommended (combine schemes with different mathematical foundations); design for fast replacement (crypto-agility)",
+        "min_ml_kem": 768, "min_ml_dsa": 65,
+        "tls_good_groups": ["X25519MLKEM768", "SecP256r1MLKEM768", "SecP384r1MLKEM1024", "MLKEM768", "MLKEM1024"],
+        "timeline": [],
+        "sources": ["The Hacker News 2026-12-01 (CIRG recommendations) [SECONDARY]", "NSA CSA Dec 2026: hybrid per IETF RFC 10024 [VERIFIED]"],
+    },
+    "cnsa2": {
+        "name": "CNSA 2.0 (national security systems; NSA)",
+        "kem": "ML-KEM-1024 (FIPS 203)",
+        "signature": "ML-DSA-87 (FIPS 204); LMS or XMSS (SP 800-208) for firmware/software signing; HSS and XMSS^MT NOT allowed",
+        "symmetric_hash": "AES-256; SHA-384 or SHA-512 (SHA3-384/512 only for internal hardware integrity checks)",
+        "interim_cnsa1": "ECDH/ECDSA P-384, SHA-384, RSA >= 3072 (CNSA 1.0); not approved: DSA, EdDSA, other curves, deprecated DH groups, pairing-based",
+        "hybrid": "NOT required by NSA; only hybrids NSA specified publicly count as CNSA 2.0 compliant; 'hybrid' alone does not mean quantum-resistant (FAQ v2.2)",
+        "min_ml_kem": 1024, "min_ml_dsa": 87,
+        "tls_good_groups": ["MLKEM1024"],
+        "timeline": [
+            "2027-01-01: NSA expects NEW deployments to be CNSA 2.0 compliant (FAQ v2.2) [VERIFIED]",
+            "2027: NIAP stops accepting products that have not started the quantum transition; archiving of non-conforming certificates expected from late 2027 (FAQ v2.2) [VERIFIED]",
+            "2030-12-31: fielded commercial equipment must be transitioned (CNSSP 15, per FAQ v2.2); dates vary by equipment type [VERIFIED]",
+        ],
+        "sources": ["NSA CSA Dec 2026, Table I/II [VERIFIED]", "NSA CNSA 2.0 FAQ v2.2 Oct 2026 [VERIFIED]"],
+    },
+}
+
+WATCHED_SCHEMES = {
+    "hawk": "HAWK (NIST additional-signature candidate): its team withdrew it after a key recovery on HAWK-256 derived with an AI model in July 2026 (The Hacker News 2026-12-01) [SECONDARY]. Do not plan on it.",
+    "structured_lattices": "CIRG (21 cryptographers, 2026-12): the new quantum attack on module-lattice math is theoretical and 'galactic' for ML-KEM/ML-DSA parameters; confidence in structured lattices over the long term is reduced -> keep migrating, prefer higher levels, hybrids where policy allows, and crypto-agility [SECONDARY]. Primary papers not yet read.",
+}
+
+VENDOR_QUESTION_PHASES = [  # ASD ACSC / CISA / NSA questionnaire; phase names from its five tables [VERIFIED]
+    "1 Locate and inventory cryptographic dependencies (CBOM or equivalent; where is cryptography implemented?)",
+    "2 Assess risk to individual systems",
+    "3 Triage and prioritise systems for transition",
+    "4 Implement post-quantum cryptographic algorithms",
+    "5 Communicate with vendors and educate stakeholders",
+]
+
+CRYPTO_AGILITY_CHECKLIST = [
+    "Central inventory of algorithms/parameters per system (CBOM) kept current",
+    "Algorithm choice is configuration, not code (no hard-coded primitives)",
+    "Spare memory/CPU/firmware-update path to add new algorithms (NSA FAQ v2.2: agility is necessary for the transition)",
+    "Ability to swap a scheme quickly if a flaw appears (CIRG recommendation)",
+    "Roots of trust: RSA 3072 or P-384 base size when updating CAs (NSA CSA Dec 2026)",
+]
+
+PQ_TLS_GROUP_CANDIDATES = [  # (openssl group name, kind)
+    ("X25519MLKEM768", "hybrid"), ("SecP256r1MLKEM768", "hybrid"), ("SecP384r1MLKEM1024", "hybrid"),
+    ("MLKEM768", "pure"), ("MLKEM1024", "pure"),
+]
+_NEGOTIATED_RE = re.compile(r"Negotiated TLS1\.3 group:\s*([A-Za-z0-9_\-<>]+)|(?:Peer|Server) Temp Key:\s*([A-Za-z0-9_\-]+)", re.I)
+
+
+def _s_client_group(host, port, group, timeout=10):
+    """Offer ONLY `group` in a TLS 1.3 handshake. Returns ('ok', negotiated) | ('rejected', None) | ('untestable', reason)."""
+    cmd = ["openssl", "s_client", "-connect", f"{host}:{port}", "-servername", host, "-tls1_3", "-groups", group]
+    try:
+        p = subprocess.run(cmd, input=b"", capture_output=True, timeout=timeout)
+    except FileNotFoundError:
+        return "untestable", "openssl not installed"
+    except subprocess.TimeoutExpired:
+        return "untestable", "timeout"
+    out = (p.stdout + p.stderr).decode("utf-8", "replace")
+    low = out.lower()
+    if "unknown group" in low or "unsupported group" in low or "error with command" in low or "invalid" in low and "groups" in low:
+        return "untestable", "local OpenSSL does not know this group"
+    for m in _NEGOTIATED_RE.finditer(out):
+        name = (m.group(1) or m.group(2) or "").strip()
+        if name.strip("<>").upper() in ("NULL", "NONE", ""):
+            continue  # a failed handshake prints "Negotiated TLS1.3 group: <NULL>"
+        if name.lower() == group.lower() and "cipher is (none)" not in low:
+            return "ok", name
+        return "rejected", name
+    if "connect:errno" in low or "connection refused" in low or "getaddrinfo" in low:
+        return "untestable", "connection failed"
+    return "rejected", None
+
+
+def audit_tls_pq_groups(host, port=443, profile="general"):
+    """TLS 1.3 PQ key exchange is negotiated through the key-share GROUP (e.g. X25519MLKEM768), not the cipher suite."""
+    prof = PQ_PROFILES.get(profile, PQ_PROFILES["general"])
+    base = {"layer": "SYSTEM", "sub": "TLS-PQ-GROUP", "host": f"{host}:{port}", "profile": profile}
+    accepted, rejected, untestable = [], [], []
+    for group, kind in PQ_TLS_GROUP_CANDIDATES:
+        state, info = _s_client_group(host, port, group)
+        (accepted if state == "ok" else rejected if state == "rejected" else untestable).append((group, kind, info))
+    findings = []
+    if accepted:
+        names = [g for g, _k, _i in accepted]
+        good = [g for g in names if g in prof["tls_good_groups"]]
+        findings.append(dict(base, description=f"TLS 1.3 accepts PQ key exchange group(s): {', '.join(names)}",
+                             risk="PQ_SAFE" if good else "PQ_PARAM_BELOW_POLICY",
+                             note=("meets the %s profile" % profile) if good else
+                             "profile %s expects %s" % (profile, ", ".join(prof["tls_good_groups"]))))
+    elif len(untestable) == len(PQ_TLS_GROUP_CANDIDATES):
+        findings.append(dict(base, description="PQ key exchange could NOT be tested (%s)" % untestable[0][2],
+                             note="inconclusive: no claim made about this host"))
+    else:
+        findings.append(dict(base, description="TLS 1.3 did not accept any PQ key exchange group (tested: %s)" %
+                             ", ".join(g for g, _k, _i in rejected),
+                             risk="SNDL_VULNERABLE",
+                             note=("enable X25519MLKEM768 (IETF RFC 10024)" if profile == "general" else
+                                   "CNSA 2.0 expects ML-KEM-1024 key establishment; follow the CNSA 2.0 TLS profile (IETF draft) and NSA guidance")))
+    return findings
+
+
+_PARAM_SUFFIXES = {".py", ".js", ".ts", ".go", ".java", ".rs", ".c", ".h", ".cpp", ".cs", ".json", ".yaml", ".yml",
+                   ".toml", ".conf", ".cfg", ".md", ".txt", ".tf", ".ini", ".sh"}
+_PARAM_SKIP_DIRS = {".git", "node_modules", "venv", ".venv", "__pycache__", "reports", "backups"}
+PQ_PARAM_PATTERNS = [
+    (re.compile(r"ml[-_ ]?kem[-_ ]?(512|768|1024)", re.I), "ml-kem"),
+    (re.compile(r"ml[-_ ]?dsa[-_ ]?(44|65|87)", re.I), "ml-dsa"),
+    (re.compile(r"\bkyber[-_ ]?(512|768|1024)\b", re.I), "kyber-draft"),
+    (re.compile(r"\bdilithium[-_ ]?([2-5])\b", re.I), "dilithium-draft"),
+    (re.compile(r"\bhawk[-_ ]?(?:256|512|1024)?\b", re.I), "hawk"),
+    (re.compile(r"\b(hss|xmss[-_ ]?mt)\b", re.I), "hss-xmssmt"),
+    (re.compile(r"\b(ed25519|ed448|eddsa)\b", re.I), "eddsa"),
+    (re.compile(r"\b(falcon|fn[-_ ]?dsa)\b", re.I), "falcon"),
+]
+
+
+def audit_pq_params(target, profile="general", max_files=3000):
+    """Parameter-level look at PQ algorithm names in text/config/source (v1 counted any 'kyber/ml-kem' as good)."""
+    prof = PQ_PROFILES.get(profile, PQ_PROFILES["general"])
+    root = Path(target)
+    files = [root] if root.is_file() else []
+    if root.is_dir():
+        for dp, dn, fn in os.walk(root):
+            dn[:] = [d for d in dn if d not in _PARAM_SKIP_DIRS]
+            for f in fn:
+                if Path(f).suffix.lower() in _PARAM_SUFFIXES:
+                    files.append(Path(dp) / f)
+                    if len(files) >= max_files:
+                        break
+            if len(files) >= max_files:
+                break
+    findings = []
+    for fp in files:
+        try:
+            if fp.stat().st_size > 1_000_000:
+                continue
+            lines = fp.read_text(errors="replace").splitlines()
+        except OSError:
+            continue
+        for ln, line in enumerate(lines, 1):
+            for rx, kind in PQ_PARAM_PATTERNS:
+                m = rx.search(line)
+                if not m:
+                    continue
+                risk, desc, note = None, None, None
+                level = None
+                try:
+                    level = int(m.group(1))
+                except (IndexError, ValueError):
+                    level = None
+                if kind == "ml-kem" and level and level < prof["min_ml_kem"]:
+                    risk, desc = "PQ_PARAM_BELOW_POLICY", f"ML-KEM-{level} is below the {profile} profile minimum (ML-KEM-{prof['min_ml_kem']})"
+                elif kind == "ml-dsa" and level and level < prof["min_ml_dsa"]:
+                    risk, desc = "PQ_PARAM_BELOW_POLICY", f"ML-DSA-{level} is below the {profile} profile minimum (ML-DSA-{prof['min_ml_dsa']})"
+                elif kind in ("kyber-draft", "dilithium-draft"):
+                    risk, desc = "TRANSITION_REQUIRED", "pre-standard Kyber/Dilithium name: confirm FIPS 203/204 final (ML-KEM/ML-DSA) is what is implemented"
+                elif kind == "hawk":
+                    risk, desc, note = "TRANSITION_REQUIRED", "HAWK referenced: scheme withdrawn (see WATCHED_SCHEMES)", WATCHED_SCHEMES["hawk"]
+                elif kind == "hss-xmssmt" and profile == "cnsa2":
+                    risk, desc = "PQ_PARAM_BELOW_POLICY", "HSS / XMSS^MT are not allowed by NSA (only LMS and XMSS from SP 800-208)"
+                elif kind == "eddsa" and profile == "cnsa2":
+                    risk, desc = "SNDL_VULNERABLE", "EdDSA is not an approved algorithm in CNSA 1.0/2.0 (NSA CSA Dec 2026)"
+                elif kind == "falcon" and profile == "cnsa2":
+                    risk, desc = "PQ_PARAM_BELOW_POLICY", "Falcon/FN-DSA is not listed in CNSA 2.0 Table I (ML-DSA-87 is the signature)"
+                if risk:
+                    findings.append({"layer": "CRYPTO", "sub": "PQ-PARAMS", "file": str(fp), "line": ln,
+                                     "match": line.strip()[:100], "description": desc, "risk": risk,
+                                     "profile": profile, **({"note": note} if note else {})})
+    return findings
+
+
+def pq_guidance(profile="general"):
+    prof = PQ_PROFILES.get(profile, PQ_PROFILES["general"])
+    return {"profile": profile, "name": prof["name"], "kem": prof["kem"], "signature": prof["signature"],
+            "hybrid": prof["hybrid"], "timeline": prof["timeline"], "sources": prof["sources"],
+            "watched_schemes": WATCHED_SCHEMES, "crypto_agility_checklist": CRYPTO_AGILITY_CHECKLIST,
+            "vendor_questionnaire_phases": VENDOR_QUESTION_PHASES}
 
 
 # ─── Layer 2: CODE patterns ─────────────────────────────────────────────────────
@@ -1065,6 +1262,8 @@ def main():
     ap.add_argument("--file", default=None, help="Archivo cert o codigo")
     ap.add_argument("--image", default=None, help="Imagen Docker")
     ap.add_argument("--output", default=None, help="JSON salida")
+    ap.add_argument("--profile", choices=sorted(PQ_PROFILES), default="general",
+                    help="policy profile: general (hybrid + agility) or cnsa2 (national security systems)")
     args = ap.parse_args()
 
     all_findings = []
@@ -1073,6 +1272,8 @@ def main():
         all_findings.extend(audit_crypto_primitives(args.target))
     if args.layer in ("all", "code") and args.target:
         all_findings.extend(audit_code(args.target))
+    if args.layer in ("all", "crypto", "code") and args.target and Path(args.target).exists():
+        all_findings.extend(audit_pq_params(args.target, args.profile))
     if args.layer in ("all", "system", "tls") and args.host:
         all_findings.extend(audit_tls(args.host, args.port))
     if args.layer in ("all", "ssh") and args.host:
