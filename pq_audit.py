@@ -219,7 +219,7 @@ def audit_tls_pq_groups(host, port=443, profile="general"):
 
 
 _PARAM_SUFFIXES = {".py", ".js", ".ts", ".go", ".java", ".rs", ".c", ".h", ".cpp", ".cs", ".json", ".yaml", ".yml",
-                   ".toml", ".conf", ".cfg", ".md", ".txt", ".tf", ".ini", ".sh"}
+                   ".toml", ".conf", ".cfg", ".tf", ".ini", ".sh"}
 _PARAM_SKIP_DIRS = {".git", "node_modules", "venv", ".venv", "__pycache__", "reports", "backups"}
 PQ_PARAM_PATTERNS = [
     (re.compile(r"ml[-_ ]?kem[-_ ]?(512|768|1024)", re.I), "ml-kem"),
@@ -230,6 +230,7 @@ PQ_PARAM_PATTERNS = [
     (re.compile(r"\b(hss|xmss[-_ ]?mt)\b", re.I), "hss-xmssmt"),
     (re.compile(r"\b(ed25519|ed448|eddsa)\b", re.I), "eddsa"),
     (re.compile(r"\b(falcon|fn[-_ ]?dsa)\b", re.I), "falcon"),
+    (re.compile(r"\b(slh[-_ ]?dsa|sphincs\+?)", re.I), "slh-dsa"),
 ]
 
 
@@ -237,6 +238,7 @@ def audit_pq_params(target, profile="general", max_files=3000):
     """Parameter-level look at PQ algorithm names in text/config/source (v1 counted any 'kyber/ml-kem' as good)."""
     prof = PQ_PROFILES.get(profile, PQ_PROFILES["general"])
     root = Path(target)
+    _set_scan_root(root)
     files = [root] if root.is_file() else []
     if root.is_dir():
         for dp, dn, fn in os.walk(root):
@@ -252,6 +254,8 @@ def audit_pq_params(target, profile="general", max_files=3000):
     for fp in files:
         try:
             if fp.stat().st_size > 1_000_000:
+                continue
+            if _in_vendor_dir(fp) or _is_test_path(fp) or (fp.suffix.lower() in _CONFIG_EXTS and _is_knowledge_path(fp)):
                 continue
             lines = fp.read_text(errors="replace").splitlines()
         except OSError:
@@ -279,6 +283,8 @@ def audit_pq_params(target, profile="general", max_files=3000):
                     risk, desc = "PQ_PARAM_BELOW_POLICY", "HSS / XMSS^MT are not allowed by NSA (only LMS and XMSS from SP 800-208)"
                 elif kind == "eddsa" and profile == "cnsa2":
                     risk, desc = "SNDL_VULNERABLE", "EdDSA is not an approved algorithm in CNSA 1.0/2.0 (NSA CSA Dec 2026)"
+                elif kind == "slh-dsa" and profile == "cnsa2":
+                    risk, desc = "PQ_PARAM_BELOW_POLICY", "SLH-DSA/SPHINCS+ is not approved for any use in NSS (NSA CNSA 2.0 FAQ v2.2)"
                 elif kind == "falcon" and profile == "cnsa2":
                     risk, desc = "PQ_PARAM_BELOW_POLICY", "Falcon/FN-DSA is not listed in CNSA 2.0 Table I (ML-DSA-87 is the signature)"
                 if risk:
@@ -318,8 +324,31 @@ CODE_PATTERNS = [
     (r'\bMath\.random\(\)', "JS Math.random (not cryptographic)", "BROKEN_NOW"),
     # JWT alg none
     (r'"alg"\s*:\s*"none"', "JWT alg=none", "BROKEN_NOW"),
+    (r'generateKeyPair(?:Sync)?\(\s*[\'"]rsa[\'"][^)]*modulusLength\s*:\s*(?:512|768|1024|2048)', "Node RSA modulusLength < 3072", "SNDL_VULNERABLE"),
+    (r'createSign\(\s*[\'"]RSA-', "Node RSA signature (quantum-vulnerable)", "SNDL_VULNERABLE"),
+    (r'generateKeyPair(?:Sync)?\(\s*[\'"](?:ec|x25519|ed25519|dh)[\'"]', "Node EC/X25519/Ed25519 key generation (quantum-vulnerable)", "SNDL_VULNERABLE"),
+    (r'createCipheriv\(\s*[\'"]aes-128-', "AES-128 (Grover leaves ~64-bit quantum security)", "TRANSITION_REQUIRED"),
+    (r'generate_private_key\([^)]*key_size\s*=\s*(?:512|768|1024|2048)', "Python cryptography RSA key_size < 3072", "SNDL_VULNERABLE"),
+    (r'rsa\.GenerateKey\([^,]+,\s*(?:512|768|1024|2048)\)', "Go RSA key < 3072", "SNDL_VULNERABLE"),
+    (r'(?:KeyPairGenerator|KeyFactory|Cipher|Signature)\.getInstance\(\s*["\'](?:RSA|EC|ECDSA|DSA|DH|ECDH)\b', "Java public-key algorithm in use (quantum-vulnerable)", "SNDL_VULNERABLE"),
+    (r'\bRSA\.(?:generate|importKey|import_key)\((?![^)]*(?:512|768|1024|2048))', "Python RSA key in use (quantum-vulnerable)", "SNDL_VULNERABLE"),
+    (r'rsa\.generate_private_key\((?![^)]*key_size\s*=\s*(?:512|768|1024|2048))', "Python cryptography RSA key (quantum-vulnerable)", "SNDL_VULNERABLE"),
+    (r'\b(?:ec|ECC)\.(?:generate_private_key|generate)\(', "Python EC key in use (quantum-vulnerable)", "SNDL_VULNERABLE"),
+    (r'rsa\.GenerateKey\([^,]+,\s*(?!512|768|1024|2048)\d+\)', "Go RSA key in use (quantum-vulnerable)", "SNDL_VULNERABLE"),
+    (r'ecdsa\.GenerateKey\(', "Go ECDSA key in use (quantum-vulnerable)", "SNDL_VULNERABLE"),
+    (r'(?m)^\s*(?:from\s+(?:Crypto|Cryptodome)\.PublicKey\s+import\s+[^\n]*\b(?:RSA|ECC|DSA)\b|from\s+cryptography\.hazmat\.primitives\.asymmetric\s+import\s+[^\n]*\b(?:rsa|ec|dsa|dh)\b)', "Imports a quantum-vulnerable public-key library (inventory)", "SNDL_VULNERABLE"),
+    (r'(?m)^\s*"crypto/(?:rsa|ecdsa|elliptic|dsa)"', "Go imports a quantum-vulnerable public-key package (inventory)", "SNDL_VULNERABLE"),
+    (r'require\(\s*[\'"](?:node-rsa|jsrsasign|elliptic|node-forge)[\'"]\s*\)', "JS imports a public-key library (quantum-vulnerable algorithms)", "SNDL_VULNERABLE"),
+    (r'[\'"]alg[\'"]\s*:\s*[\'"](?:RS|PS|ES)(?:256|384|512)[\'"]', "JWT/JWKS RSA or ECDSA signature algorithm (quantum-vulnerable)", "SNDL_VULNERABLE"),
+    (r'[\'"]kty[\'"]\s*:\s*[\'"](?:RSA|EC)[\'"]', "JWK with RSA/EC key type (quantum-vulnerable)", "SNDL_VULNERABLE"),
+    (r'ssl_ciphers\s+[^;\n]*(?:RC4|3DES|DES-CBC|MD5|NULL|EXPORT|aNULL)', "Weak cipher in ssl_ciphers", "BROKEN_NOW"),
+    (r'[\'"]-newkey[\'"]\s*,\s*[\'"]rsa:(?:512|768|1024|2048)[\'"]', "openssl req RSA key < 3072 (argument list)", "SNDL_VULNERABLE"),
+    (r'openssl\s+req\b[^\n]*-newkey\s+rsa:(?:512|768|1024|2048)\b', "openssl req RSA key < 3072", "SNDL_VULNERABLE"),
+    (r'rsa_keygen_bits\s*[:=]\s*(?:512|768|1024|2048)\b', "openssl genpkey RSA key < 3072", "SNDL_VULNERABLE"),
+    (r'ssh-keygen\b[^\n]*-t\s+rsa\b', "ssh-keygen RSA key (quantum-vulnerable)", "SNDL_VULNERABLE"),
     # plaintext passwords
-    (r'password\s*=\s*["\'][^"\']+["\']', "Password hardcoded", "BROKEN_NOW"),
+    (r'password\s*=\s*["\'](?!\$|`|\{\{|<|%)[^"\']+["\']', "Password hardcoded", "BROKEN_NOW"),
+    (r'=\s*["\'](?:MD5|SHA-?1)["\']\s*;', "Weak hash name kept in a constant (possible indirect use)", "TRANSITION_REQUIRED"),
     # weak TLS config
     (r'SSLv(?:2|3)|TLSv?1\.0|TLSv?1\.1', "Obsolete TLS version", "BROKEN_NOW"),
     (r'SSL_OP_NO_TLSv1_[23]', "TLS force downgrade", "BROKEN_NOW"),
@@ -349,14 +378,19 @@ def audit_code(path):
     p = Path(path)
     if not p.exists():
         return [{"error": f"Path not found: {path}"}]
+    _set_scan_root(p)
     findings = []
     files = [p] if p.is_file() else list(p.rglob("*"))
-    code_exts = {".py", ".js", ".ts", ".java", ".go", ".rb", ".php", ".cs", ".cpp", ".c", ".h", ".rs", ".sh"}
+    code_exts = {".py", ".js", ".ts", ".java", ".go", ".rb", ".php", ".cs", ".cpp", ".c", ".h", ".rs", ".sh", ".kt"} | _CONFIG_EXTS
 
     for f in files:
         if not f.is_file():
             continue
         if f.suffix.lower() not in code_exts:
+            continue
+        if _in_vendor_dir(f):
+            continue
+        if f.name in _LOCKFILES or _is_test_path(f) or (f.suffix.lower() in _CONFIG_EXTS and _is_knowledge_path(f)):
             continue
         if f.stat().st_size > 10_000_000:  # skip >10MB
             continue
@@ -369,6 +403,12 @@ def audit_code(path):
                 line_num = content[:m.start()].count("\n") + 1
                 line_text = content.split("\n")[line_num - 1] if line_num <= content.count("\n") + 1 else ""
                 if "pq-audit: noqa" in line_text:
+                    continue
+                if desc != "Password hardcoded" and _is_comment_line(line_text, f.suffix.lower()):
+                    continue
+                if "random" in desc.lower() and not _security_context(content, m.start()):
+                    continue
+                if desc == "Password hardcoded" and not _real_password_literal(m.group(0), f):
                     continue
                 findings.append({
                     "layer": "CODE",
@@ -429,6 +469,7 @@ def audit_tls(host, port=443, profile="general"):
             "error": str(e),
         })
     findings.extend(audit_tls_pq_groups(host, port, profile))
+    findings.extend(audit_tls_cert(host, port, profile))
     return findings
 
 
@@ -455,64 +496,301 @@ def audit_ssh_config(host, port=22):
     return findings
 
 
-def audit_x509_cert(cert_path):
-    """Layer 3c: analyze x509 certificate."""
+# ─── v2.1: X.509 parsing for current OpenSSL, certificate checks inside the TLS audit, embedded keys in binaries, evidence metadata ───
+TOOL_VERSION = "2.1.0"
+
+_X509_BITS_RE = re.compile(r"(?:RSA )?Public-Key:\s*\((\d+) bit\)")
+_X509_PKALG_RE = re.compile(r"Public Key Algorithm:\s*(\S+)")
+_X509_SIGALG_RE = re.compile(r"Signature Algorithm:\s*(\S+)")
+_X509_CURVE_RE = re.compile(r"(?:NIST CURVE|ASN1 OID):\s*(\S+)")
+
+
+def _x509_findings(text, ref, profile="general", sub="X509"):
+    """Classify an `openssl x509 -text` dump: signature hash, key algorithm, key size/curve, PQ certificate algorithms."""
+    prof = PQ_PROFILES.get(profile, PQ_PROFILES["general"])
+    base = {"layer": "SYSTEM", "sub": sub}
+    base["file" if os.path.exists(ref) else "host"] = ref
     findings = []
-    try:
-        # Usamos openssl para inspeccionar
-        r = subprocess.run(
-            ["openssl", "x509", "-in", cert_path, "-noout", "-text"],
-            capture_output=True, text=True, timeout=15,
-        )
-        if r.returncode != 0:
-            return [{"error": f"openssl failed: {r.stderr[:200]}"}]
-
-        out = r.stdout
-        # Algoritmo firma
-        if "Signature Algorithm: md5" in out.lower():
-            findings.append({
-                "layer": "SYSTEM", "sub": "X509",
-                "file": cert_path,
-                "description": "Cert firmado con MD5",
-                "risk": "BROKEN_NOW",
-            })
-        if "signature algorithm: sha1" in out.lower():
-            findings.append({
-                "layer": "SYSTEM", "sub": "X509",
-                "file": cert_path,
-                "description": "Cert firmado con SHA-1",
-                "risk": "BROKEN_NOW",
-            })
-        # Key size RSA
-        m = re.search(r"RSA Public-Key: \((\d+) bit", out)
+    sig = (_X509_SIGALG_RE.search(text) or [None, ""])[1]
+    pk = (_X509_PKALG_RE.search(text) or [None, ""])[1]
+    low_sig = sig.lower()
+    if low_sig.startswith("md5") or "md5with" in low_sig:
+        findings.append(dict(base, description="Certificate signed with MD5", risk="BROKEN_NOW", signature_algorithm=sig))
+    elif low_sig.startswith("sha1") or "sha1with" in low_sig:
+        findings.append(dict(base, description="Certificate signed with SHA-1", risk="BROKEN_NOW", signature_algorithm=sig))
+    bits_m = _X509_BITS_RE.search(text)
+    bits = int(bits_m.group(1)) if bits_m else None
+    pkl = pk.lower()
+    if pkl.startswith("rsa") and bits:
+        std = bits in (1024, 2048, 3072, 4096, 7680, 8192, 15360)
+        extra = "" if std else " (non-standard modulus size)"
+        if bits < 2048:
+            findings.append(dict(base, description=f"RSA key {bits}-bit below the 2048-bit minimum{extra}", risk="BROKEN_NOW",
+                                 key_algorithm="RSA", key_bits=bits))
+        else:
+            note = "any RSA key is quantum-vulnerable (Shor); migrate authentication to ML-DSA when the PKI supports it"
+            if profile == "cnsa2" and bits < 3072:
+                note += "; CNSA 1.0 interim minimum is RSA 3072"
+            findings.append(dict(base, description=f"RSA key {bits}-bit: quantum-vulnerable{extra}", risk="SNDL_VULNERABLE",
+                                 key_algorithm="RSA", key_bits=bits, note=note))
+    elif "ecpublickey" in pkl or pkl.startswith("ec"):
+        curve = (_X509_CURVE_RE.search(text) or [None, "unknown"])[1]
+        cl = curve.lower()
+        if any(w in cl for w in ("secp192", "prime192", "secp224", "224r1")):
+            findings.append(dict(base, description=f"EC curve {curve} deprecated", risk="BROKEN_NOW", key_algorithm="EC", curve=curve))
+        else:
+            note = "EC keys are quantum-vulnerable (Shor)"
+            if profile == "cnsa2" and not any(c in cl for c in ("384", "521")):
+                note += "; curves other than P-384/P-521 are not approved by NSA"
+            findings.append(dict(base, description=f"EC key on {curve}: quantum-vulnerable", risk="SNDL_VULNERABLE",
+                                 key_algorithm="EC", curve=curve, note=note))
+    elif pkl in ("ed25519", "ed448"):
+        note = "EdDSA is quantum-vulnerable" + ("; EdDSA is not an NSA-approved algorithm (CNSA 1.0/2.0)" if profile == "cnsa2" else "")
+        findings.append(dict(base, description=f"{pk} key: quantum-vulnerable", risk="SNDL_VULNERABLE", key_algorithm=pk, note=note))
+    else:
+        m = re.search(r"ML-DSA-(44|65|87)", pk + " " + sig, re.I)
         if m:
-            bits = int(m.group(1))
-            if bits < 2048:
-                findings.append({
-                    "layer": "SYSTEM", "sub": "X509",
-                    "file": cert_path,
-                    "description": f"RSA key {bits}-bit (broken)",
-                    "risk": "BROKEN_NOW",
-                })
-            elif bits < 3072:
-                findings.append({
-                    "layer": "SYSTEM", "sub": "X509",
-                    "file": cert_path,
-                    "description": f"RSA key {bits}-bit (SNDL vulnerable)",
-                    "risk": "SNDL_VULNERABLE",
-                })
-        # ECDSA curves
-        if "secp192" in out.lower() or "secp224" in out.lower():
-            findings.append({
-                "layer": "SYSTEM", "sub": "X509",
-                "file": cert_path,
-                "description": "ECDSA con curva deprecada",
-                "risk": "BROKEN_NOW",
-            })
-
-    except Exception as e:
-        findings.append({"error": str(e)})
+            lvl = int(m.group(1))
+            below = lvl < prof["min_ml_dsa"]
+            findings.append(dict(base, description=f"ML-DSA-{lvl} certificate", key_algorithm=f"ML-DSA-{lvl}",
+                                 risk="PQ_PARAM_BELOW_POLICY" if below else "PQ_SAFE",
+                                 note=f"profile {profile} expects ML-DSA-{prof['min_ml_dsa']} or higher" if below else "meets the profile"))
+        elif re.search(r"SLH-DSA", pk + " " + sig, re.I):
+            not_nss = profile == "cnsa2"
+            findings.append(dict(base, description="SLH-DSA certificate", key_algorithm="SLH-DSA",
+                                 risk="PQ_PARAM_BELOW_POLICY" if not_nss else "PQ_SAFE",
+                                 note="SLH-DSA is not approved for any use in NSS (NSA CNSA 2.0 FAQ v2.2)" if not_nss else "NIST FIPS 205"))
     return findings
+
+
+def audit_x509_cert(cert_path, profile="general"):
+    """Layer 3c: certificate file (PEM or DER) -> key algorithm/size, curve, signature hash, PQ certificate algorithms."""
+    for inform in ("PEM", "DER"):
+        try:
+            r = subprocess.run(["openssl", "x509", "-inform", inform, "-in", cert_path, "-noout", "-text"],
+                               capture_output=True, text=True, timeout=15)
+        except Exception as e:
+            return [{"error": str(e)}]
+        if r.returncode == 0:
+            return _x509_findings(r.stdout, cert_path, profile)
+    return [{"error": f"openssl could not read {cert_path}: {r.stderr[:160]}"}]
+
+
+def audit_x509_der(der, ref, profile="general", sub="TLS-CERT"):
+    try:
+        r = subprocess.run(["openssl", "x509", "-inform", "DER", "-noout", "-text"], input=der, capture_output=True, timeout=15)
+    except Exception as e:
+        return [{"error": str(e)}]
+    if r.returncode != 0:
+        return []
+    return _x509_findings(r.stdout.decode("utf-8", "replace"), ref, profile, sub)
+
+
+def audit_tls_cert(host, port=443, profile="general"):
+    """The certificate authenticates the server: a PQ key exchange does not make an RSA/ECDSA certificate quantum-safe."""
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    try:
+        with socket.create_connection((host, port), timeout=10) as sock:
+            with ctx.wrap_socket(sock, server_hostname=host) as ssock:
+                der = ssock.getpeercert(binary_form=True)
+    except Exception:
+        return []
+    return audit_x509_der(der, f"{host}:{port}", profile) if der else []
+
+
+_RSA_OID = bytes.fromhex("06092a864886f70d010101")
+_PQ_OIDS = {bytes.fromhex("0609608648016503040401"): "ML-KEM-512", bytes.fromhex("0609608648016503040402"): "ML-KEM-768",
+            bytes.fromhex("0609608648016503040403"): "ML-KEM-1024", bytes.fromhex("0609608648016503040311"): "ML-DSA-44",
+            bytes.fromhex("0609608648016503040312"): "ML-DSA-65", bytes.fromhex("0609608648016503040313"): "ML-DSA-87"}
+
+
+def _der_len(b, i):
+    n = b[i]
+    if n < 0x80:
+        return n, i + 1
+    k = n & 0x7F
+    return int.from_bytes(b[i + 1:i + 1 + k], "big"), i + 1 + k
+
+
+def audit_binary_crypto(path, max_bytes=64 * 1024 * 1024):
+    """Static look inside any file/binary: embedded RSA SubjectPublicKeyInfo (incl. inside certificates) -> modulus size; PQ algorithm OIDs."""
+    p = Path(path)
+    if not p.is_file():
+        return []
+    if p.stat().st_size > max_bytes:
+        return [{"layer": "SOFTWARE", "sub": "RE-CRYPTO", "file": str(p), "description": f"larger than {max_bytes} bytes: embedded-key scan skipped"}]
+    data = p.read_bytes()
+    findings = []
+    for m in re.finditer(re.escape(_RSA_OID), data):
+        i = m.end()
+        try:
+            if data[i:i + 2] == b"\x05\x00":
+                i += 2
+            if data[i] != 0x03:
+                continue
+            _, i = _der_len(data, i + 1)
+            i += 1
+            if data[i] != 0x30:
+                continue
+            _, i = _der_len(data, i + 1)
+            if data[i] != 0x02:
+                continue
+            ln, i = _der_len(data, i + 1)
+            bits = int.from_bytes(data[i:i + ln], "big").bit_length()
+        except IndexError:
+            continue
+        if bits < 512:
+            continue
+        std = bits in (1024, 2048, 3072, 4096, 7680, 8192, 15360)
+        findings.append({"layer": "SOFTWARE", "sub": "RE-RSA", "file": str(p), "offset": m.start(), "key_algorithm": "RSA", "key_bits": bits,
+                         "description": f"embedded RSA public key, modulus {bits} bits" + ("" if std else " (non-standard size)"),
+                         "risk": "BROKEN_NOW" if bits < 2048 else "SNDL_VULNERABLE"})
+    for oid, name in _PQ_OIDS.items():
+        if oid in data:
+            findings.append({"layer": "SOFTWARE", "sub": "RE-PQ", "file": str(p), "description": f"embedded OID for {name} (presence only, usage not verified)",
+                             "key_algorithm": name})
+    return findings
+
+
+_VENDOR_DIRS = {"node_modules", ".git", "vendor", "target", "build", "dist", "__pycache__", "venv", ".venv", "site-packages", ".tox"}
+_SECURITY_CONTEXT_RE = re.compile(r"\b(?:token|secret|nonce|salt|passw\w*|session\w*|csrf|otp|iv|uuid|crypt\w*|sign(?:ature|ing)?)\b|(?:api|secret|private|session|crypto)[_-]?key", re.I)
+
+
+_SCAN_ROOT = None
+
+
+def _set_scan_root(p):
+    """Skip rules (vendored, test, knowledge dirs) are relative to the scanned directory; an explicit single file is never skipped."""
+    global _SCAN_ROOT
+    _SCAN_ROOT = p if p.is_dir() else None
+
+
+def _rel_dirs(path):
+    if _SCAN_ROOT is None:
+        return None
+    try:
+        return Path(path).relative_to(_SCAN_ROOT).parts[:-1]
+    except ValueError:
+        return Path(path).parts[:-1]
+
+
+def _in_vendor_dir(path):
+    """Vendored/generated trees: known names plus hidden directories (.cache, .next, ...) except CI definitions."""
+    d = _rel_dirs(path)
+    if d is None:
+        return False
+    return bool(set(d) & _VENDOR_DIRS) or any(x.startswith(".") and x not in (".github", ".circleci", ".gitlab") for x in d)
+
+
+def _security_context(content, pos, window=240):
+    """Math.random()/random.random() only matter when the value protects something: look for security words around the call."""
+    return bool(_SECURITY_CONTEXT_RE.search(content[max(0, pos - window):pos + window]))
+
+
+_CONFIG_EXTS = {".json", ".yml", ".yaml", ".conf", ".cfg", ".ini", ".toml", ".tf", ".properties"}
+_LOCKFILES = {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "poetry.lock", "Cargo.lock", "go.sum", "composer.lock"}
+_TEST_DIRS = {"test", "tests", "__tests__", "spec", "specs", "fixtures", "testdata", "examples", "samples", "mocks"}
+_KNOWLEDGE_DIRS = {"rules", "patterns", "fp_patterns", "signatures", "docs", "doc", "detections"}
+_PLACEHOLDER_PW = {"pass", "password", "passwd", "example", "test", "test123", "changeme", "secret", "x", "pw", "xxx", "none", "null", "not configured",
+                   "your_password", "yourpassword", "<password>", "foo", "bar"}
+
+
+def _is_test_path(path):
+    d = _rel_dirs(path)
+    if d is None:
+        return False
+    n = Path(path).name.lower()
+    return bool(set(x.lower() for x in d) & _TEST_DIRS) or n.startswith("test_") or n.endswith(("_test.go", "_test.py", ".test.ts", ".test.js", ".spec.ts", ".spec.js")) or n == "conftest.py"
+
+
+def _is_knowledge_path(path):
+    d = _rel_dirs(path)
+    return bool(d is not None and set(x.lower() for x in d) & _KNOWLEDGE_DIRS)
+
+
+def _real_password_literal(matched, path):
+    """A hard-coded password finding needs a literal that is not a placeholder, template, regex or runtime expression, outside test files."""
+    if _is_test_path(path):
+        return False
+    m = re.search(r"""passw\w*\s*=\s*["']([^"']*)["']""", matched, re.I)
+    v = m.group(1) if m else ""
+    if len(v) < 4 or v.lower() in _PLACEHOLDER_PW:
+        return False
+    if re.search(r"[{}()\[\]\\$<%+]", v) or v.startswith(("$", "`")):
+        return False
+    return True
+
+
+_ALGO_CALL_RE = re.compile(r"""(?:createHash|createHmac|createCipheriv|createDecipheriv|createSign|createVerify|MessageDigest\.getInstance|Cipher\.getInstance|hashlib\.new)\(\s*['"]([A-Za-z0-9_\-/\.]+)['"]""")
+_KNOWN_ALGO_RE = re.compile(r"^(?:md[45]|sha-?1|sha1|des|3des|des3|des-|rc[24]|blowfish|rsa|dsa|ecdsa|ecdh|dh|ec|ed25519|x25519|secp|aes-?(?:128|192|256)|chacha20|sha-?(?:224|256|384|512)|sha3|blake|hmac|scrypt|pbkdf2|argon)", re.I)
+
+
+def audit_algorithm_names(path):
+    """Never drop silently: an algorithm name passed to a crypto API that the tool cannot classify is reported as UNRECOGNIZED
+    (a lesson from CBOM generators that detected a call and then omitted the algorithm because its spelling was unknown)."""
+    p = Path(path)
+    _set_scan_root(p)
+    files = [p] if p.is_file() else [f for f in p.rglob("*") if f.is_file() and f.suffix.lower() in (".py", ".js", ".ts", ".java", ".go", ".kt", ".cs", ".rb", ".php")]
+    out = []
+    for f in files[:5000]:
+        if _in_vendor_dir(f) or _is_test_path(f):
+            continue
+        try:
+            text = f.read_text(errors="replace")
+        except OSError:
+            continue
+        for m in _ALGO_CALL_RE.finditer(text):
+            name = m.group(1)
+            if _KNOWN_ALGO_RE.match(name.replace("_", "-")):
+                continue
+            ln = text[:m.start()].count("\n") + 1
+            out.append({"layer": "CODE", "sub": "ALGO-NAME", "file": str(f), "line": ln, "algorithm": name, "classification": "UNRECOGNIZED",
+                        "description": f"algorithm name '{name}' passed to a crypto API is not classified by pq-audit (reported, not dropped)"})
+    return out
+
+
+def _is_comment_line(line, ext=""):
+    s = line.strip()
+    return s.startswith(("#", "//", "/*", "*", "--", ";"))
+
+
+# NSA "A Digital Armor": HNDL = harvest now, decrypt later (confidentiality, key exchange / data encryption);
+# TNFL = trust now, forge later (authentication: signatures, certificates, code signing). A hybrid KEX answers HNDL only.
+_THREAT_BY_SUB = {"TLS": "HNDL", "TLS-PQ-GROUP": "HNDL", "X509": "TNFL", "TLS-CERT": "TNFL", "RE-RSA": "TNFL"}
+
+
+def annotate_evidence(findings, profile="general"):
+    """MVP provenance: every finding says which tool/version/profile produced it, when, against which artifact (with hash for files)."""
+    import hashlib
+    import uuid
+    scan_id = uuid.uuid4().hex[:12]
+    now = datetime.now(timezone.utc).isoformat()
+    cache = {}
+    for f in findings:
+        ref = f.get("file") or f.get("host") or ""
+        sha = None
+        if f.get("file") and os.path.isfile(f["file"]):
+            if f["file"] not in cache:
+                try:
+                    h = hashlib.sha256()
+                    with open(f["file"], "rb") as fh:
+                        for chunk in iter(lambda: fh.read(1 << 20), b""):
+                            h.update(chunk)
+                    cache[f["file"]] = h.hexdigest()
+                except OSError:
+                    cache[f["file"]] = None
+            sha = cache[f["file"]]
+        ev = {"evidence_source": f"{f.get('layer', '?')}/{f.get('sub', '-')}", "last_verified": now, "evidence_ref": f"{scan_id}:{ref}",
+              "tool": "pq-audit", "tool_version": TOOL_VERSION, "profile": profile}
+        if sha:
+            ev["artifact_sha256"] = sha
+        f["evidence"] = ev
+        thr = _THREAT_BY_SUB.get(f.get("sub"))
+        if thr:
+            f["quantum_threat"] = thr
+    return scan_id
 
 
 # ─── Layer 4: DEPS ──────────────────────────────────────────────────────────────
@@ -699,7 +977,7 @@ def audit_software_file(path):
             "file": str(p),
             "sha256": h.hexdigest(),
             "note": "Verificar firma digital contra este hash (cosign / sigstore / authenticode)",
-            "risk": "TRANSITION_REQUIRED" if ext in {".exe", ".dll", ".msi"} else "PQ_SAFE",
+            **({"risk": "TRANSITION_REQUIRED"} if ext in {".exe", ".dll", ".msi"} else {}),
         })
     except Exception as e:
         findings.append({"error": f"hash failed: {e}"})
@@ -1273,12 +1551,13 @@ def main():
         all_findings.extend(audit_code(args.target))
     if args.layer in ("all", "crypto", "code") and args.target and Path(args.target).exists():
         all_findings.extend(audit_pq_params(args.target, args.profile))
+        all_findings.extend(audit_algorithm_names(args.target))
     if args.layer in ("all", "system", "tls") and args.host:
         all_findings.extend(audit_tls(args.host, args.port, args.profile))
     if args.layer in ("all", "ssh") and args.host:
         all_findings.extend(audit_ssh_config(args.host, args.port))
     if args.layer in ("all", "cert", "system") and args.file:
-        all_findings.extend(audit_x509_cert(args.file))
+        all_findings.extend(audit_x509_cert(args.file, args.profile))
     if args.layer in ("all", "deps") and args.requirements:
         all_findings.extend(audit_deps(args.requirements))
     if args.layer in ("all", "docker") and args.image:
@@ -1287,6 +1566,7 @@ def main():
         all_findings.extend(audit_network(args.host))
     if args.layer in ("all", "software") and args.file:
         all_findings.extend(audit_software_file(args.file))
+        all_findings.extend(audit_binary_crypto(args.file))
     if args.layer in ("all", "cloud") and args.target:
         all_findings.extend(audit_cloud_posture(args.target))
     if args.layer in ("all", "link") and args.target:
@@ -1304,9 +1584,11 @@ def main():
         print("[!] No findings. Check args (--target / --host / --requirements / --file / --image)")
         sys.exit(0)
 
+    scan_id = annotate_evidence(all_findings, args.profile)
     report = {
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "scope": args.layer,
+        "scanner": {"name": "pq-audit", "version": TOOL_VERSION, "scan_id": scan_id},
         "summary": {
             "total_findings": len(all_findings),
             "by_risk": {r: sum(1 for f in all_findings if f.get("risk") == r) for r in RISK_PQ.keys()},
