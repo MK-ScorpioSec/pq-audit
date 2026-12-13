@@ -272,6 +272,10 @@ See [SECURITY.md](SECURITY.md) for vulnerability reporting.
 
 ---
 
+## AI-assisted development
+
+This project is built by MK ScorpioSec together with an AI development partner (Claude, by Anthropic). Commits made with its assistance carry a `Co-Authored-By: Claude` trailer; a few earlier commits, such as repository clean-ups, do not. All changes are reviewed and approved by the maintainer before they are merged.
+
 ## License
 
 Apache 2.0 — see [LICENSE](LICENSE).
