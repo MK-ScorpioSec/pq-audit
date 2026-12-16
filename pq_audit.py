@@ -586,6 +586,52 @@ def audit_x509_der(der, ref, profile="general", sub="TLS-CERT"):
     return _x509_findings(r.stdout.decode("utf-8", "replace"), ref, profile, sub)
 
 
+CHROME_P256_CA_DATE = "2027-03-15"
+_P256_NAMES = ("prime256v1", "secp256r1", "p-256")
+_PEM_RE = re.compile(r"-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----", re.S)
+
+
+def _tls_served_chain_pems(host, port=443):
+    """Certificates the server sends (leaf first) as PEM strings, via `openssl s_client -showcerts`; [] on any failure."""
+    try:
+        r = subprocess.run(["openssl", "s_client", "-connect", f"{host}:{port}", "-servername", host, "-showcerts"],
+                           input=b"", capture_output=True, timeout=20)
+    except Exception:
+        return []
+    return _PEM_RE.findall(r.stdout.decode("utf-8", "replace"))
+
+
+def classify_ca_chain_p256(pems, ref, profile="general"):
+    """Chrome announced (2026-12-04) that from 2027-03-15 it distrusts chains containing a CA key that uses ECDSA P-256.
+    Only CA certificates count (every certificate after the leaf); the leaf key is NOT the trigger. The chain is judged as served:
+    the root is often not sent and cross-signed paths can differ by client, so confirm with the CA before acting."""
+    findings = []
+    for depth, pem in enumerate(pems[1:], start=1):
+        try:
+            r = subprocess.run(["openssl", "x509", "-noout", "-subject", "-text"], input=pem.encode(), capture_output=True, timeout=15)
+        except Exception:
+            continue
+        if r.returncode != 0:
+            continue
+        text = r.stdout.decode("utf-8", "replace")
+        pk = (_X509_PKALG_RE.search(text) or [None, ""])[1].lower()
+        curve = (_X509_CURVE_RE.search(text) or [None, ""])[1]
+        if not (("ecpublickey" in pk or pk.startswith("ec")) and curve.lower() in _P256_NAMES):
+            continue
+        subj = (re.search(r"^subject=\s*(.+)$", text, re.M) or [None, "unknown"])[1].strip()[:120]
+        findings.append({"layer": "SYSTEM", "sub": "TLS-CHAIN", "host": ref, "chain_depth": depth, "ca_subject": subj,
+                         "description": f"CA key in the served chain uses ECDSA P-256 (depth {depth}): Chrome distrusts such chains from {CHROME_P256_CA_DATE}",
+                         "risk": "TRANSITION_REQUIRED", "key_algorithm": "EC", "curve": curve,
+                         "note": "needs a chain with no P-256 CA key (ask the CA; CNSA 1.0 suites are preferred by Chrome); the server's own key type and "
+                                 "hybrid key agreement are separate tasks and do not change this result"})
+    return findings
+
+
+def audit_tls_chain_p256(host, port=443, profile="general"):
+    pems = _tls_served_chain_pems(host, port)
+    return classify_ca_chain_p256(pems, f"{host}:{port}", profile) if len(pems) > 1 else []
+
+
 def audit_tls_cert(host, port=443, profile="general"):
     """The certificate authenticates the server: a PQ key exchange does not make an RSA/ECDSA certificate quantum-safe."""
     ctx = ssl.create_default_context()
@@ -597,7 +643,8 @@ def audit_tls_cert(host, port=443, profile="general"):
                 der = ssock.getpeercert(binary_form=True)
     except Exception:
         return []
-    return audit_x509_der(der, f"{host}:{port}", profile) if der else []
+    leaf = audit_x509_der(der, f"{host}:{port}", profile) if der else []
+    return leaf + audit_tls_chain_p256(host, port, profile)
 
 
 _RSA_OID = bytes.fromhex("06092a864886f70d010101")
@@ -758,7 +805,7 @@ def _is_comment_line(line, ext=""):
 
 # NSA "A Digital Armor": HNDL = harvest now, decrypt later (confidentiality, key exchange / data encryption);
 # TNFL = trust now, forge later (authentication: signatures, certificates, code signing). A hybrid KEX answers HNDL only.
-_THREAT_BY_SUB = {"TLS": "HNDL", "TLS-PQ-GROUP": "HNDL", "X509": "TNFL", "TLS-CERT": "TNFL", "RE-RSA": "TNFL"}
+_THREAT_BY_SUB = {"TLS": "HNDL", "TLS-PQ-GROUP": "HNDL", "X509": "TNFL", "TLS-CERT": "TNFL", "TLS-CHAIN": "TNFL", "RE-RSA": "TNFL"}
 
 
 def annotate_evidence(findings, profile="general"):

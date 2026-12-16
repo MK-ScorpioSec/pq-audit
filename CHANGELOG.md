@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+### Added
+- TLS check reports CA certificates in the served chain whose key uses ECDSA P-256 (`TLS-CHAIN`, tagged `TNFL`), ahead of Chrome distrusting such chains on 2027-03-15. The server's own P-256 key is not flagged by this check.
+
 ## 2.1.0
 
 ### Added

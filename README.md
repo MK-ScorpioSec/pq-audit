@@ -37,7 +37,7 @@ A multi-layer security audit framework that evaluates cryptographic posture, inf
 |-------|---------------|
 | `crypto` | Cryptographic primitives mentioned in files or text, and parameter-level checks for ML-KEM / ML-DSA |
 | `code` | Source and configuration files (Python, JavaScript/TypeScript, Java, Go, Ruby, PHP, C#, C/C++, Rust, shell, JSON/YAML/conf) — weak hashes and ciphers, key sizes and key generation, public-key library imports, JWT/JWKS algorithms, TLS settings; unclassifiable algorithm names are reported |
-| `system` (`tls`, `ssh`, `cert`) | Live TLS handshake (version, cipher, post-quantum key-exchange groups, leaf certificate), SSH algorithms, X.509 certificate files |
+| `system` (`tls`, `ssh`, `cert`) | Live TLS handshake (version, cipher, post-quantum key-exchange groups, leaf certificate, P-256 CA keys in the served chain), SSH algorithms, X.509 certificate files |
 | `deps` | `requirements.txt` / `package.json` — cryptographic library risk |
 | `docker` | Container images — crypto-relevant binaries and libraries |
 | `network` | Weak protocols and exposed legacy services |
